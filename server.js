@@ -7,6 +7,7 @@
 //                     https://example.ru,https://www.example.ru
 const http = require("http");
 const crypto = require("crypto");
+require("dns").setDefaultResultOrder("ipv4first"); // обходим обрывы по IPv6
 
 const { BOT_TOKEN, CHAT_ID, ALLOWED_ORIGIN, RENDER_EXTERNAL_URL } = process.env;
 const PORT = process.env.PORT || 3000;
@@ -16,12 +17,25 @@ const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const SECRET = crypto.createHash("sha256").update(BOT_TOKEN).digest("hex").slice(0, 32);
 const origins = (ALLOWED_ORIGIN || "").split(",").map((s) => s.trim().replace(/\/$/, "")).filter(Boolean);
 
-const tg = (method, body) =>
-  fetch(`${API}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+// запрос к Telegram с тремя попытками (разовые обрывы соединения не страшны)
+const tg = async (method, body) => {
+  let err;
+  for (let i = 1; i <= 3; i++) {
+    try {
+      return await fetch(`${API}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch (e) {
+      err = e;
+      console.error(`Telegram ${method}: попытка ${i} не удалась:`, e.cause ? e.cause.code : e.message);
+      await new Promise((r) => setTimeout(r, 1000 * i));
+    }
+  }
+  throw err;
+};
 
 const esc = (t) =>
   String(t ?? "").slice(0, 300).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
@@ -110,6 +124,8 @@ http
     console.log("listening on", PORT);
     if (RENDER_EXTERNAL_URL) {
       try {
+        const me = await tg("getMe", {});
+        console.log("getMe:", me.status);
         const r = await tg("setWebhook", { url: `${RENDER_EXTERNAL_URL}/tg`, secret_token: SECRET });
         console.log("setWebhook:", await r.text());
       } catch (e) { console.error("setWebhook failed", e); }
