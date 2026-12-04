@@ -49,7 +49,7 @@ const esc = (t) =>
   String(t ?? "").slice(0, 300).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 
 // ---------- Хранилище: users (кто писал боту) и admins (id) ----------
-let db = { users: {}, admins: [] };
+let db = { users: {}, admins: [], orders: {} };
 const redis = async (cmd) => {
   const r = await fetch(RU, {
     method: "POST",
@@ -64,7 +64,7 @@ async function loadDb() {
     let raw;
     if (RU && RT) raw = await redis(["GET", "nfc_db"]);
     else if (fs.existsSync(DATA_FILE)) raw = fs.readFileSync(DATA_FILE, "utf8");
-    if (raw) { const d = JSON.parse(raw); db = { users: d.users || {}, admins: d.admins || [] }; }
+    if (raw) { const d = JSON.parse(raw); db = { users: d.users || {}, admins: d.admins || [], orders: d.orders || {} }; }
   } catch (e) { console.error("loadDb:", e); }
 }
 async function saveDb() {
@@ -80,14 +80,70 @@ const label = (id) => {
 };
 
 // ---------- Меню владельца ----------
+const ORDERS_ROW = [
+  { text: "🆕 Новые заказы", callback_data: "ord:new" },
+  { text: "✅ Выполненные заказы", callback_data: "ord:done" },
+];
+const ADMIN_MENU = { inline_keyboard: [ORDERS_ROW] };
 const MENU = {
   inline_keyboard: [
+    ORDERS_ROW,
     [{ text: "👤 Назначить админа", callback_data: "adm:add" }],
     [{ text: "📋 Список админов", callback_data: "adm:list" }, { text: "🗑 Убрать админа", callback_data: "adm:del" }],
   ],
 };
 const showMenu = (chat) => say(chat, "Меню управления. Заказы приходят вам и всем админам.", { reply_markup: MENU });
 const pending = new Map(); // owner -> "add" (ждём @username)
+const isStaff = (id) => id === OWNER || db.admins.includes(id);
+const menuFor = (id) => (id === OWNER ? MENU : ADMIN_MENU);
+
+// ---------- Заказы: new -> done ----------
+const doneBtn = (oid) => ({ inline_keyboard: [[{ text: "✅ Выполнено", callback_data: "ord:ok:" + oid }]] });
+const fmtDate = (ts) => new Date(ts).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" });
+const doneLine = (o) => `\n\n✅ <b>Выполнен</b> ${fmtDate(o.doneAt)}`;
+function pruneOrders() { // храним не больше 300 заказов, удаляем самые старые выполненные
+  const ids = Object.keys(db.orders);
+  if (ids.length <= 300) return;
+  ids.filter((k) => db.orders[k].status === "done")
+    .sort((a, b) => db.orders[a].doneAt - db.orders[b].doneAt)
+    .slice(0, ids.length - 300)
+    .forEach((k) => delete db.orders[k]);
+}
+
+async function onOrderCb(q, chat, d, answer) {
+  if (d === "ord:new" || d === "ord:done") {
+    await answer();
+    if (!chat) return;
+    const isNew = d === "ord:new";
+    const list = Object.entries(db.orders)
+      .filter(([, o]) => (o.status === "new") === isNew)
+      .sort((a, b) => (isNew ? a[1].ts - b[1].ts : b[1].doneAt - a[1].doneAt))
+      .slice(0, 20);
+    if (!list.length) return say(chat, isNew ? "Новых заказов нет." : "Выполненных заказов пока нет.", { reply_markup: menuFor(q.from.id) });
+    await say(chat, isNew ? `🆕 <b>Новые заказы:</b> ${list.length}` : `✅ <b>Выполненные заказы</b> (последние ${list.length})`);
+    for (const [oid, o] of list) {
+      if (isNew) await say(chat, o.text, { reply_markup: doneBtn(oid) });
+      else await say(chat, o.text + doneLine(o));
+    }
+    return say(chat, "Меню:", { reply_markup: menuFor(q.from.id) });
+  }
+  if (d.startsWith("ord:ok:")) {
+    const o = db.orders[d.slice(7)];
+    if (!o) return answer("Заказ не найден");
+    const msg = q.message;
+    const edit = () => msg && tg("editMessageText", {
+      chat_id: msg.chat.id, message_id: msg.message_id, text: o.text + doneLine(o),
+      parse_mode: "HTML", reply_markup: { inline_keyboard: [] },
+    }).catch(console.error);
+    if (o.status === "done") { await answer("Уже выполнен"); return edit(); }
+    o.status = "done";
+    o.doneAt = Date.now();
+    await saveDb();
+    await answer("Перенесён в выполненные ✅");
+    return edit();
+  }
+  return answer();
+}
 
 async function onMessage(m) {
   if (!m.from) return;
@@ -105,10 +161,11 @@ async function onMessage(m) {
   if (!OWNER) return say(m.chat.id, `Ваш chat_id: <code>${m.chat.id}</code>`);
 
   if (m.from.id !== OWNER) {
+    const isAdm = db.admins.includes(m.from.id);
     if (text.startsWith("/start")) {
-      const isAdm = db.admins.includes(m.from.id);
       await say(m.chat.id, "Привет! Это бот заказов NFC STUDIO." + (isAdm ? "\n✅ Вы админ — заказы будут приходить сюда." : ""));
     }
+    if (isAdm) await say(m.chat.id, "Заказы:", { reply_markup: ADMIN_MENU });
     return;
   }
 
@@ -138,9 +195,11 @@ async function onMessage(m) {
 
 async function onCallback(q) {
   const answer = (t) => tg("answerCallbackQuery", { callback_query_id: q.id, ...(t ? { text: t } : {}) }).catch(console.error);
-  if (q.from.id !== OWNER) return answer("Только для владельца");
+  if (!isStaff(q.from.id)) return answer("Нет доступа");
   const chat = q.message && q.message.chat.id;
   const d = q.data || "";
+  if (d.startsWith("ord:")) return onOrderCb(q, chat, d, answer);
+  if (q.from.id !== OWNER) return answer("Только для владельца");
   await answer();
   if (!chat) return;
 
@@ -221,8 +280,13 @@ async function handleOrder(req, res) {
     `👤 ${esc(o.name)}\n📞 ${esc(o.phone)}`;
 
   // получатели: основной чат + все админы
+  // заказ сохраняем как «новый» — он останется в списке, даже если отправка не удалась
+  const oid = now.toString(36) + crypto.randomBytes(2).toString("hex");
+  db.orders[oid] = { text, status: "new", ts: now };
+  pruneOrders();
+  await saveDb();
   const to = [...new Set([String(CHAT_ID), ...db.admins.map(String)])];
-  const results = await Promise.allSettled(to.map((id) => say(id, text)));
+  const results = await Promise.allSettled(to.map((id) => say(id, text, { reply_markup: doneBtn(oid) })));
   const ok = results.filter((r) => r.status === "fulfilled" && r.value.ok).length;
   if (!ok) { console.error("Ни одно сообщение не доставлено", results); return send(res, 502, "tg error", cors); }
   send(res, 200, "sent", cors);
