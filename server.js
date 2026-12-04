@@ -1,23 +1,30 @@
-// Бот @nfcmetki_bot: принимает заказы с сайта (POST /order) и шлёт их в Telegram.
+// Бот @nfcmetki_bot: заказы с сайта (POST /order) -> Telegram, плюс управление админами.
 // Без зависимостей — нужен только Node 18+.
 // Переменные окружения (задаются в Render, НЕ в коде):
 //   BOT_TOKEN       — токен от @BotFather
 //   CHAT_ID         — id чата, куда слать заказы (узнать: напишите боту /start)
-//   ALLOWED_ORIGIN  — адрес сайта, можно несколько через запятую:
-//                     https://example.ru,https://www.example.ru
+//   ALLOWED_ORIGIN  — адрес сайта (несколько — через запятую)
+//   OWNER_ID        — (необязательно) id владельца, который управляет админами. По умолчанию = CHAT_ID
+//   UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN — (рекомендуется) чтобы список админов
+//                     не терялся при перезапуске бесплатного Render. Без них данные хранятся в файле.
 const http = require("http");
+const fs = require("fs");
 const crypto = require("crypto");
 require("dns").setDefaultResultOrder("ipv4first"); // обходим обрывы по IPv6
 
 const { BOT_TOKEN, CHAT_ID, ALLOWED_ORIGIN, RENDER_EXTERNAL_URL } = process.env;
+const RU = process.env.UPSTASH_REDIS_REST_URL, RT = process.env.UPSTASH_REDIS_REST_TOKEN;
+const DATA_FILE = process.env.DATA_FILE || "data.json";
 const PORT = process.env.PORT || 3000;
 if (!BOT_TOKEN) { console.error("BOT_TOKEN не задан"); process.exit(1); }
 
+const OWNER = Number(process.env.OWNER_ID || CHAT_ID || 0);
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const SECRET = crypto.createHash("sha256").update(BOT_TOKEN).digest("hex").slice(0, 32);
 const origins = (ALLOWED_ORIGIN || "").split(",").map((s) => s.trim().replace(/\/$/, "")).filter(Boolean);
 
-// запрос к Telegram с тремя попытками (разовые обрывы соединения не страшны)
+// ---------- Telegram ----------
+// запрос с тремя попытками (разовые обрывы соединения не страшны)
 const tg = async (method, body) => {
   let err;
   for (let i = 1; i <= 3; i++) {
@@ -36,15 +43,137 @@ const tg = async (method, body) => {
   }
   throw err;
 };
+const say = (chat_id, text, extra = {}) => tg("sendMessage", { chat_id, text, parse_mode: "HTML", ...extra });
 
 const esc = (t) =>
   String(t ?? "").slice(0, 300).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 
+// ---------- Хранилище: users (кто писал боту) и admins (id) ----------
+let db = { users: {}, admins: [] };
+const redis = async (cmd) => {
+  const r = await fetch(RU, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${RT}` },
+    body: JSON.stringify(cmd),
+    signal: AbortSignal.timeout(8000),
+  });
+  return (await r.json()).result;
+};
+async function loadDb() {
+  try {
+    let raw;
+    if (RU && RT) raw = await redis(["GET", "nfc_db"]);
+    else if (fs.existsSync(DATA_FILE)) raw = fs.readFileSync(DATA_FILE, "utf8");
+    if (raw) { const d = JSON.parse(raw); db = { users: d.users || {}, admins: d.admins || [] }; }
+  } catch (e) { console.error("loadDb:", e); }
+}
+async function saveDb() {
+  try {
+    const raw = JSON.stringify(db);
+    if (RU && RT) await redis(["SET", "nfc_db", raw]);
+    else fs.writeFileSync(DATA_FILE, raw);
+  } catch (e) { console.error("saveDb:", e); }
+}
+const label = (id) => {
+  const u = db.users[id] || {};
+  return u.username ? "@" + esc(u.username) : esc(u.name || id);
+};
+
+// ---------- Меню владельца ----------
+const MENU = {
+  inline_keyboard: [
+    [{ text: "👤 Назначить админа", callback_data: "adm:add" }],
+    [{ text: "📋 Список админов", callback_data: "adm:list" }, { text: "🗑 Убрать админа", callback_data: "adm:del" }],
+  ],
+};
+const showMenu = (chat) => say(chat, "Меню управления. Заказы приходят вам и всем админам.", { reply_markup: MENU });
+const pending = new Map(); // owner -> "add" (ждём @username)
+
+async function onMessage(m) {
+  if (!m.from) return;
+  const text = typeof m.text === "string" ? m.text.trim() : "";
+  // в группах отвечаем только на /start (чтобы узнать id группы)
+  if (m.chat.type !== "private") {
+    if (text.startsWith("/start")) await say(m.chat.id, `chat_id этого чата: <code>${m.chat.id}</code>`);
+    return;
+  }
+  // запоминаем всех, кто пишет боту — так можно найти человека по @username
+  const rec = { username: (m.from.username || "").toLowerCase(), name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") };
+  const old = db.users[m.from.id];
+  if (!old || old.username !== rec.username || old.name !== rec.name) { db.users[m.from.id] = rec; await saveDb(); }
+
+  if (!OWNER) return say(m.chat.id, `Ваш chat_id: <code>${m.chat.id}</code>`);
+
+  if (m.from.id !== OWNER) {
+    if (text.startsWith("/start")) {
+      const isAdm = db.admins.includes(m.from.id);
+      await say(m.chat.id, "Привет! Это бот заказов NFC STUDIO." + (isAdm ? "\n✅ Вы админ — заказы будут приходить сюда." : ""));
+    }
+    return;
+  }
+
+  // владелец
+  if (pending.get(OWNER) === "add" && text && !text.startsWith("/")) {
+    pending.delete(OWNER);
+    const mt = text.match(/@?([A-Za-z0-9_]{4,32})/);
+    const uname = mt ? mt[1].toLowerCase() : "";
+    const id = Object.keys(db.users).find((k) => db.users[k].username === uname);
+    if (!id) {
+      await say(m.chat.id, `Не нашёл @${esc(uname || text)}. Человек должен сначала открыть бота и нажать Start (/start), и у него должен быть username в Telegram.`);
+    } else if (Number(id) === OWNER) {
+      await say(m.chat.id, "Это вы — владелец, вы и так получаете заказы.");
+    } else if (db.admins.includes(Number(id))) {
+      await say(m.chat.id, `${label(id)} уже админ.`);
+    } else {
+      db.admins.push(Number(id));
+      await saveDb();
+      await say(m.chat.id, `✅ ${label(id)} назначен админом.`);
+      say(Number(id), "Вас назначили админом бота NFC STUDIO. Теперь заказы будут приходить сюда.").catch(console.error);
+    }
+    return showMenu(m.chat.id);
+  }
+  pending.delete(OWNER);
+  return showMenu(m.chat.id);
+}
+
+async function onCallback(q) {
+  const answer = (t) => tg("answerCallbackQuery", { callback_query_id: q.id, ...(t ? { text: t } : {}) }).catch(console.error);
+  if (q.from.id !== OWNER) return answer("Только для владельца");
+  const chat = q.message && q.message.chat.id;
+  const d = q.data || "";
+  await answer();
+  if (!chat) return;
+
+  if (d === "adm:add") {
+    pending.set(OWNER, "add");
+    return say(chat, "Отправьте <b>@username</b> человека, которого назначить админом.\n(Он должен сначала написать боту /start.)");
+  }
+  if (d === "adm:list") {
+    const lines = db.admins.map((id, i) => `${i + 1}. ${label(id)}`);
+    return say(chat, "<b>Владелец:</b> вы\n<b>Админы:</b>\n" + (lines.length ? lines.join("\n") : "пока нет"), { reply_markup: MENU });
+  }
+  if (d === "adm:del") {
+    if (!db.admins.length) return say(chat, "Админов пока нет.", { reply_markup: MENU });
+    return say(chat, "Кого убрать?", {
+      reply_markup: { inline_keyboard: db.admins.map((id) => [{ text: "❌ " + (db.users[id] && db.users[id].username ? "@" + db.users[id].username : (db.users[id] && db.users[id].name) || id), callback_data: "adm:rm:" + id }]) },
+    });
+  }
+  if (d.startsWith("adm:rm:")) {
+    const id = Number(d.slice(7));
+    if (!db.admins.includes(id)) return say(chat, "Этого админа уже нет в списке.", { reply_markup: MENU });
+    const name = label(id);
+    db.admins = db.admins.filter((x) => x !== id);
+    await saveDb();
+    say(id, "Вас больше нет в списке админов бота.").catch(console.error);
+    return say(chat, `🗑 ${name} больше не админ.`, { reply_markup: MENU });
+  }
+}
+
+// ---------- HTTP ----------
 const send = (res, code, body = "", headers = {}) => {
   res.writeHead(code, { "Content-Type": "text/plain; charset=utf-8", ...headers });
   res.end(body);
 };
-
 const readJson = (req) =>
   new Promise((resolve, reject) => {
     let size = 0, data = "";
@@ -57,8 +186,7 @@ const readJson = (req) =>
     req.on("error", reject);
   });
 
-// 1 заказ в 5 секунд с IP
-const last = new Map();
+const last = new Map(); // 1 заказ в 5 секунд с IP
 const ipOf = (req) => (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
 
 async function handleOrder(req, res) {
@@ -92,42 +220,41 @@ async function handleOrder(req, res) {
     `📍 ${esc(o.addr)}\n\n` +
     `👤 ${esc(o.name)}\n📞 ${esc(o.phone)}`;
 
-  try {
-    const r = await tg("sendMessage", { chat_id: CHAT_ID, text, parse_mode: "HTML" });
-    if (!r.ok) { console.error("Telegram:", r.status, await r.text()); return send(res, 502, "tg error", cors); }
-    send(res, 200, "sent", cors);
-  } catch (e) {
-    console.error(e);
-    send(res, 502, "tg error", cors);
-  }
+  // получатели: основной чат + все админы
+  const to = [...new Set([String(CHAT_ID), ...db.admins.map(String)])];
+  const results = await Promise.allSettled(to.map((id) => say(id, text)));
+  const ok = results.filter((r) => r.status === "fulfilled" && r.value.ok).length;
+  if (!ok) { console.error("Ни одно сообщение не доставлено", results); return send(res, 502, "tg error", cors); }
+  send(res, 200, "sent", cors);
 }
 
-// Вебхук Telegram: на /start бот присылает chat_id
 async function handleTg(req, res) {
   if (req.method !== "POST" || req.headers["x-telegram-bot-api-secret-token"] !== SECRET) return send(res, 403, "");
   send(res, 200, "");
   try {
-    const m = (await readJson(req)).message;
-    if (m && typeof m.text === "string" && m.text.startsWith("/start"))
-      await tg("sendMessage", { chat_id: m.chat.id, text: `Ваш chat_id: ${m.chat.id}` });
+    const u = await readJson(req);
+    if (u.message) await onMessage(u.message);
+    else if (u.callback_query) await onCallback(u.callback_query);
   } catch (e) { console.error(e); }
 }
 
-http
-  .createServer((req, res) => {
-    const path = (req.url || "").split("?")[0];
-    if (path === "/order") return handleOrder(req, res);
-    if (path === "/tg") return handleTg(req, res);
-    send(res, 200, "ok"); // healthcheck
-  })
-  .listen(PORT, async () => {
-    console.log("listening on", PORT);
-    if (RENDER_EXTERNAL_URL) {
-      try {
-        const me = await tg("getMe", {});
-        console.log("getMe:", me.status);
-        const r = await tg("setWebhook", { url: `${RENDER_EXTERNAL_URL}/tg`, secret_token: SECRET });
-        console.log("setWebhook:", await r.text());
-      } catch (e) { console.error("setWebhook failed", e); }
-    }
-  });
+loadDb().then(() => {
+  http
+    .createServer((req, res) => {
+      const path = (req.url || "").split("?")[0];
+      if (path === "/order") return handleOrder(req, res);
+      if (path === "/tg") return handleTg(req, res);
+      send(res, 200, "ok"); // healthcheck
+    })
+    .listen(PORT, async () => {
+      console.log("listening on", PORT, "| storage:", RU && RT ? "upstash" : "file");
+      if (RENDER_EXTERNAL_URL) {
+        try {
+          const me = await tg("getMe", {});
+          console.log("getMe:", me.status);
+          const r = await tg("setWebhook", { url: `${RENDER_EXTERNAL_URL}/tg`, secret_token: SECRET });
+          console.log("setWebhook:", await r.text());
+        } catch (e) { console.error("setWebhook failed", e); }
+      }
+    });
+});
