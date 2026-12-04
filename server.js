@@ -272,7 +272,7 @@ async function handleOrder(req, res) {
 
   const items = (Array.isArray(o.items) ? o.items : []).slice(0, 30).map(esc).join("\n");
   const text =
-    `🛒 <b>Новый заказ ${esc(o.num)}</b>\n${esc(o.dt)}\n\n` +
+    `${o.demo ? "🧪 <b>ДЕМО</b>\n" : ""}🛒 <b>Новый заказ ${esc(o.num)}</b>\n${esc(o.dt)}\n\n` +
     `${items}\n\n` +
     `💰 Итого: <b>${esc(o.total)} ₽</b> (доставка ${esc(o.dl)} ₽)\n` +
     `🚚 ${o.service === "wb" ? "Wildberries" : "Авито Доставка"}, ${esc(o.city)}\n` +
